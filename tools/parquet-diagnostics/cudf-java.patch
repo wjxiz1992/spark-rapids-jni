@@ -1,0 +1,496 @@
+--- a/ai/rapids/cudf/HostMemoryBuffer.java
++++ b/ai/rapids/cudf/HostMemoryBuffer.java
+@@ -30,6 +30,8 @@
+  * Be aware that the off heap memory limits set by Java do not apply to these buffers.
+  */
+ public class HostMemoryBuffer extends MemoryBuffer {
++  final PqHost pqHistory;
++  volatile PqHost.Drain pqDrain;
+   static final boolean defaultPreferPinned;
+   private static final Logger log = LoggerFactory.getLogger(HostMemoryBuffer.class);
+
+@@ -187,10 +189,12 @@
+
+   HostMemoryBuffer(long address, long length, MemoryBufferCleaner cleaner) {
+     super(address, length, cleaner);
++    pqHistory = PqDiag.ON ? new PqHost() : null;
+   }
+
+   private HostMemoryBuffer(long address, long lengthInBytes, HostMemoryBuffer parent) {
+     super(address, lengthInBytes, parent);
++    pqHistory = parent.pqHistory;
+     // This is a slice so we are not going to mark it as allocated
+   }
+
+@@ -277,6 +281,13 @@
+     long requestedAddress = this.address + offset;
+     addressOutOfBoundsCheck(requestedAddress, 1, "setByte");
+     UnsafeMemoryAccessor.setByte(requestedAddress, value);
++    if (pqHistory != null) {
++      try {
++        pqHistory.putByte(requestedAddress, value);
++      } catch (RuntimeException | OutOfMemoryError e) {
++        System.err.println("PQA INCOMPLETE op=fill");
++      }
++    }
+   }
+
+   /**
+@@ -293,6 +304,15 @@
+     long requestedAddress = this.address + srcOffset;
+     addressOutOfBoundsCheck(requestedAddress, len, "getBytes");
+     UnsafeMemoryAccessor.getBytes(dst, dstOffset, requestedAddress, len);
++    PqHost.Drain drain = pqDrain;
++    if (drain != null) {
++      try {
++        drain.accept(dst, dstOffset, srcOffset, len);
++      } catch (RuntimeException | OutOfMemoryError e) {
++        pqDrain = null;
++        System.err.println("PQA INCOMPLETE op=drain");
++      }
++    }
+   }
+
+   /**
+@@ -307,6 +327,13 @@
+     long requestedAddress = this.address + offset;
+     addressOutOfBoundsCheck(requestedAddress, len, "setBytes");
+     UnsafeMemoryAccessor.setBytes(requestedAddress, data, srcOffset, len);
++    if (pqHistory != null) {
++      try {
++        pqHistory.put(requestedAddress, data, srcOffset, len);
++      } catch (RuntimeException | OutOfMemoryError e) {
++        System.err.println("PQA INCOMPLETE op=fill");
++      }
++    }
+   }
+
+   /**
+--- a/ai/rapids/cudf/NativeDepsLoader.java
++++ b/ai/rapids/cudf/NativeDepsLoader.java
+@@ -389,7 +389,11 @@
+       throw new RuntimeException("Error loading dependencies", e);
+     }
+     long t0 = System.currentTimeMillis();
+-    loadDep(path, preserveDep);
++    if (baseName.equals("cudf") && PqDiag.ON) {
++      PqDiag.load(path, preserveDep || libNativeDir != null);
++    } else {
++      loadDep(path, preserveDep);
++    }
+     recordTiming(timings, baseName, LOAD_MS_IDX, System.currentTimeMillis() - t0);
+   }
+
+@@ -547,6 +551,11 @@
+       throw new IllegalArgumentException("maxConcurrentReads must be positive");
+     }
+     ChunkManifest manifest = ChunkManifest.load(manifestResource);
++    boolean probe = "libcudf.so".equals(mappedName) && PqDiag.ON;
++    if (probe && (manifest.librarySize != 1267959408L || manifest.chunkCount != 38
++        || manifest.chunkSize != 33554432L)) {
++      throw new IOException("Unexpected libcudf chunk layout");
++    }
+     int concurrentReads = Math.min(maxConcurrentReads, manifest.chunkCount);
+     ExecutorService executor = Executors.newFixedThreadPool(concurrentReads);
+     List<Future<?>> chunkFutures = new ArrayList<>(manifest.chunkCount);
+@@ -560,6 +569,7 @@
+         }
+         executor.shutdown();
+         awaitChunks(chunkFutures, mappedName);
++        if (probe) PqDiag.checkedFile = loc;
+       } finally {
+         shutdownAndAwait(executor);
+       }
+@@ -577,7 +587,7 @@
+     long expectedCrc32 = manifest.expectedChunkCrc32(chunkIndex);
+     return executor.submit(() -> {
+       extractChunk(chunkResource, outputChannel, outputOffset, expectedSize, expectedCrc32,
+-          manifest.zstdCompressed);
++          manifest.zstdCompressed, "libcudf.so".equals(mappedName) && PqDiag.ON ? chunkIndex : -1);
+       return null;
+     });
+   }
+@@ -628,7 +638,8 @@
+
+   private static void extractChunk(
+       URL resource, FileChannel outputChannel, long outputOffset,
+-      long expectedSize, long expectedCrc32, boolean zstdCompressed) throws IOException {
++      long expectedSize, long expectedCrc32, boolean zstdCompressed, int verifyIndex) throws IOException {
++    java.security.MessageDigest digest = verifyIndex < 0 ? null : PqDiag.chunkDigest();
+     byte[] buffer = new byte[COPY_BUFFER_SIZE];
+     ByteBuffer bytes = ByteBuffer.wrap(buffer);
+     CRC32 crc = new CRC32();
+@@ -648,6 +659,7 @@
+         }
+
+         crc.update(buffer, 0, read);
++        if (digest != null) digest.update(buffer, 0, read);
+         bytes.clear();
+         bytes.limit(read);
+         long writeOffset = outputOffset + totalBytes;
+@@ -664,6 +676,7 @@
+       throw new IOException("Could not locate native dependency chunk " + resource, e);
+     }
+
++    if (digest != null) PqDiag.checkChunk(verifyIndex, digest);
+     if (totalBytes != expectedSize) {
+       throw new IOException(String.format(Locale.ROOT,
+           "Native dependency chunk %s has size %d bytes, expected %d",
+--- a/ai/rapids/cudf/ParquetChunkedReader.java
++++ b/ai/rapids/cudf/ParquetChunkedReader.java
+@@ -92,13 +92,10 @@
+                               ParquetOptions opts, HostMemoryBuffer buffer,
+                               long offset, long len) {
+     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
+-    long[] handles = create(chunkSizeByteLimit,passReadLimit,  opts.getIncludeColumnNames(), opts.getReadBinaryAsString(), null,
+-        addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy());
+-    handle = handles[0];
+-    if (handle == 0) {
+-      throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
+-    }
+-    multiHostBufferSourceHandle = handles[1];
++    if (PqDiag.ON) {
++      input = new PqInput(new HostMemoryBuffer[]{buffer}, addrsSizes);
++    }
++    openBuffers(chunkSizeByteLimit, passReadLimit, opts, addrsSizes);
+   }
+
+   /**
+@@ -119,13 +116,42 @@
+       addrsSizes[i * 2] = buffers[i].getAddress();
+       addrsSizes[(i * 2) + 1] = buffers[i].getLength();
+     }
+-    long[] handles = create(chunkSizeByteLimit,passReadLimit,  opts.getIncludeColumnNames(), opts.getReadBinaryAsString(), null,
+-        addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy());
+-    handle = handles[0];
+-    if (handle == 0) {
+-      throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
+-    }
+-    multiHostBufferSourceHandle = handles[1];
++    if (PqDiag.ON) {
++      input = new PqInput(buffers, addrsSizes);
++    }
++    openBuffers(chunkSizeByteLimit, passReadLimit, opts, addrsSizes);
++  }
++
++  private PqInput input;
++
++  private void openBuffers(long chunkSizeByteLimit, long passReadLimit,
++                           ParquetOptions opts, long[] addrsSizes) {
++    PqInput trace = input;
++    long previous = trace == null ? 0 : PqDiag.enter(trace.id);
++    boolean opened = false;
++    try {
++      long[] handles = create(chunkSizeByteLimit, passReadLimit, opts.getIncludeColumnNames(),
++          opts.getReadBinaryAsString(), null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
++          opts.timestampOverflowPolicy());
++      handle = handles[0];
++      if (handle == 0) {
++        throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
++      }
++      multiHostBufferSourceHandle = handles[1];
++      opened = true;
++    } finally {
++      if (trace != null) {
++        trace.leave(previous);
++        if (!opened) {
++          input = null;
++          try {
++            trace.nativeFailure("create");
++          } finally {
++            trace.end();
++          }
++        }
++      }
++    }
+   }
+
+   /**
+@@ -172,7 +198,22 @@
+       firstCall = false;
+       return true;
+     }
+-    return hasNext(handle);
++    PqInput trace = input;
++    if (trace == null) {
++      return hasNext(handle);
++    }
++    long previous = PqDiag.enter(trace.id);
++    boolean ok = false;
++    try {
++      boolean more = hasNext(handle);
++      ok = true;
++      return more;
++    } finally {
++      trace.leave(previous);
++      if (!ok) {
++        trace.nativeFailure("hasNext");
++      }
++    }
+   }
+
+   /**
+@@ -187,12 +228,53 @@
+       throw new IllegalStateException("Native chunked Parquet reader object may have been closed.");
+     }
+
+-    long[] columnPtrs = readChunk(handle);
++    PqInput trace = input;
++    long[] columnPtrs;
++    if (trace == null) {
++      columnPtrs = readChunk(handle);
++    } else {
++      long previous = PqDiag.enter(trace.id);
++      boolean ok = false;
++      try {
++        columnPtrs = readChunk(handle);
++        ok = true;
++      } finally {
++        trace.leave(previous);
++        if (!ok) {
++          trace.nativeFailure("readChunk");
++        }
++      }
++    }
+     return columnPtrs != null ? Table.fromRowCountAndColumns(columnPtrs) : null;
+   }
+
+   @Override
+   public void close() {
++    PqInput trace = input;
++    if (trace == null) {
++      closeResources();
++      return;
++    }
++    input = null;
++    trace.beforeClose();
++    long previous = PqDiag.enter(trace.id);
++    boolean ok = false;
++    try {
++      closeResources();
++      ok = true;
++    } finally {
++      trace.leave(previous);
++      try {
++        if (!ok) {
++          trace.nativeFailure("close");
++        }
++      } finally {
++        trace.end();
++      }
++    }
++  }
++
++  private void closeResources() {
+     if (handle != 0) {
+       close(handle);
+       handle = 0;
+--- a/ai/rapids/cudf/ParquetTableWriter.java
++++ b/ai/rapids/cudf/ParquetTableWriter.java
+@@ -16,6 +16,8 @@
+   }
+
+   private final HostBufferConsumer consumer;
++  private final PqConsumer probe;
++  private boolean writeFailed;
+   private final HostMemoryAllocator hostMemoryAllocator;
+
+   ParquetTableWriter(ParquetWriterOptions options, File outputFile) {
+@@ -40,33 +42,45 @@
+         options.getFlatParquetFieldId(),
+         outputFile.getAbsolutePath()));
+     this.consumer = null;
++    this.probe = null;
+     this.hostMemoryAllocator = DefaultHostMemoryAllocator.get();
+   }
+
+   ParquetTableWriter(ParquetWriterOptions options, HostBufferConsumer consumer,
+       HostMemoryAllocator hostMemoryAllocator) {
+-    super(writeParquetBufferBegin(options.getFlatColumnNames(),
+-        options.getTopLevelChildren(),
+-        options.getFlatNumChildren(),
+-        options.getFlatIsNullable(),
+-        options.getMetadataKeys(),
+-        options.getMetadataValues(),
+-        options.getCompressionType().nativeId,
+-        options.getRowGroupSizeRows(),
+-        options.getRowGroupSizeBytes(),
+-        options.getMaxDictionarySize(),
+-        options.getDictionaryPolicy().nativeId,
+-        options.getStatisticsFrequency().nativeId,
+-        options.getStatisticsTruncateLength(),
+-        options.getFlatIsTimeTypeInt96(),
+-        options.getFlatPrecision(),
+-        options.getFlatIsMap(),
+-        options.getFlatIsBinary(),
+-        options.getFlatHasParquetFieldId(),
+-        options.getFlatParquetFieldId(),
+-        consumer, hostMemoryAllocator));
+-    this.consumer = consumer;
++    super(0);
++    this.probe = PqDiag.ON && consumer != null ? new PqConsumer(consumer) : null;
++    this.consumer = probe == null ? consumer : probe;
+     this.hostMemoryAllocator = hostMemoryAllocator;
++    try {
++      this.writerHandle = writeParquetBufferBegin(options.getFlatColumnNames(),
++          options.getTopLevelChildren(),
++          options.getFlatNumChildren(),
++          options.getFlatIsNullable(),
++          options.getMetadataKeys(),
++          options.getMetadataValues(),
++          options.getCompressionType().nativeId,
++          options.getRowGroupSizeRows(),
++          options.getRowGroupSizeBytes(),
++          options.getMaxDictionarySize(),
++          options.getDictionaryPolicy().nativeId,
++          options.getStatisticsFrequency().nativeId,
++          options.getStatisticsTruncateLength(),
++          options.getFlatIsTimeTypeInt96(),
++          options.getFlatPrecision(),
++          options.getFlatIsMap(),
++          options.getFlatIsBinary(),
++          options.getFlatHasParquetFieldId(),
++          options.getFlatParquetFieldId(),
++          this.consumer, probe == null ? hostMemoryAllocator : probe.track(hostMemoryAllocator));
++    } catch (RuntimeException | Error failure) {
++      if (probe != null) {
++        probe.clearLive();
++        System.err.println("PQA NATIVE_FAILURE dir=OUTPUT id=" + probe.id + " phase=begin");
++        PqDiag.end(probe.id, false);
++      }
++      throw failure;
++    }
+   }
+
+   @Override
+@@ -83,7 +97,22 @@
+     if (writerHandle == 0) {
+       throw new IllegalStateException("Writer was already closed");
+     }
+-    writeParquetChunk(writerHandle, tableHandle, tableMemSize);
++    if (probe == null) {
++      writeParquetChunk(writerHandle, tableHandle, tableMemSize);
++      return;
++    }
++    long previous = PqDiag.enter(probe.id);
++    try {
++      writeParquetChunk(writerHandle, tableHandle, tableMemSize);
++      probe.afterWrite();
++    } catch (RuntimeException | Error failure) {
++      writeFailed = true;
++      probe.clearLive();
++      System.err.println("PQA NATIVE_FAILURE dir=OUTPUT id=" + probe.id + " phase=write");
++      throw failure;
++    } finally {
++      PqDiag.leave(previous);
++    }
+   }
+
+   @Override
+@@ -118,14 +147,40 @@
+   }
+
+   private HostMemoryBuffer finish(boolean returnFooter) {
++    if (probe == null) {
++      return finishWriter(returnFooter);
++    }
++    boolean success = false;
++    try {
++      HostMemoryBuffer result = finishWriter(returnFooter);
++      success = !writeFailed;
++      if (success) probe.logEnd();
++      return result;
++    } catch (RuntimeException | Error failure) {
++      System.err.println("PQA NATIVE_FAILURE dir=OUTPUT id=" + probe.id + " phase=finish");
++      throw failure;
++    } finally {
++      probe.clearLive();
++      PqDiag.end(probe.id, success);
++    }
++  }
++
++  private HostMemoryBuffer finishWriter(boolean returnFooter) {
+     long handle = writerHandle;
+     writerHandle = 0;
+     HostMemoryBuffer footer = null;
+     try {
+-      if (returnFooter) {
+-        footer = writeParquetEndAndGetFooter(handle, hostMemoryAllocator);
+-      } else {
+-        writeParquetEnd(handle);
++      long previous = probe == null ? 0L : PqDiag.enter(probe.id);
++      try {
++        if (returnFooter) {
++          footer = writeParquetEndAndGetFooter(handle, hostMemoryAllocator);
++        } else {
++          writeParquetEnd(handle);
++        }
++      } finally {
++        if (probe != null) {
++          PqDiag.leave(previous);
++        }
+       }
+     } catch (RuntimeException | Error e) {
+       if (consumer != null) {
+--- a/ai/rapids/cudf/PinnedMemoryPool.java
++++ b/ai/rapids/cudf/PinnedMemoryPool.java
+@@ -282,6 +282,7 @@
+       }
+     }
+     this.poolSize = poolSize;
++    if (PqDiag.ON) PqDiag.warmup();
+   }
+
+   @Override
+--- a/ai/rapids/cudf/Table.java
++++ b/ai/rapids/cudf/Table.java
+@@ -1463,6 +1463,9 @@
+     assert offset >= 0 && offset < buffer.length;
+     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
+     try {
++      if (PqDiag.ON) {
++        return fromRowCountAndColumns(readParquetChecked(opts, new HostMemoryBuffer[]{buffer}, addrsSizes));
++      }
+       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
+           null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+           opts.timestampOverflowPolicy()));
+@@ -1486,12 +1489,39 @@
+       addrsSizes[(i * 2) + 1] = buffers[i].getLength();
+     }
+     try {
++      if (PqDiag.ON) {
++        return fromRowCountAndColumns(readParquetChecked(opts, buffers, addrsSizes));
++      }
+       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
+           null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+           opts.timestampOverflowPolicy()));
+     } finally {
+       reachabilityFence(buffers);
++    }
++  }
++
++  private static long[] readParquetChecked(ParquetOptions opts, HostMemoryBuffer[] buffers,
++                                           long[] addrsSizes) {
++    PqInput trace = new PqInput(buffers, addrsSizes);
++    long previous = PqDiag.enter(trace.id);
++    boolean ok = false;
++    try {
++      long[] result = readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
++          null, addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy());
++      ok = true;
++      return result;
++    } finally {
++      trace.leave(previous);
++      try {
++        if (ok) {
++          trace.beforeClose();
++        } else {
++          trace.nativeFailure("readParquet");
++        }
++      } finally {
++        trace.end();
++      }
+     }
+   }
+
+   /**
